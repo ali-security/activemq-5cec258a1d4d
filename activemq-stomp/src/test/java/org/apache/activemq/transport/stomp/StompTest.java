@@ -25,6 +25,7 @@ import static org.junit.Assert.fail;
 
 import java.io.IOException;
 import java.io.StringReader;
+import java.lang.reflect.Field;
 import java.net.SocketTimeoutException;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -47,7 +48,12 @@ import javax.jms.Session;
 import javax.jms.TextMessage;
 import javax.management.ObjectName;
 
+import javax.net.ssl.SSLEngineResult;
+import javax.net.ssl.SSLEngineResult.HandshakeStatus;
+import javax.net.ssl.SSLSocket;
 import org.apache.activemq.broker.BrokerService;
+import org.apache.activemq.broker.TransportConnection;
+import org.apache.activemq.broker.TransportConnector;
 import org.apache.activemq.broker.jmx.BrokerViewMBean;
 import org.apache.activemq.broker.jmx.QueueViewMBean;
 import org.apache.activemq.broker.region.AbstractSubscription;
@@ -58,7 +64,10 @@ import org.apache.activemq.broker.region.policy.PolicyMap;
 import org.apache.activemq.command.ActiveMQDestination;
 import org.apache.activemq.command.ActiveMQQueue;
 import org.apache.activemq.command.ActiveMQTextMessage;
+import org.apache.activemq.transport.nio.NIOSSLTransport;
+import org.apache.activemq.util.NioSslTestUtil;
 import org.apache.activemq.util.Wait;
+import org.junit.Assume;
 import org.junit.Test;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -76,6 +85,7 @@ public class StompTest extends StompTestSupport {
     protected Session session;
     protected ActiveMQQueue queue;
     protected XStream xstream;
+    protected String clientSslProtocol;
 
     private final String xmlObject = "<pojo>\n"
             + "  <name>Dejan</name>\n"
@@ -131,6 +141,7 @@ public class StompTest extends StompTestSupport {
         queue = new ActiveMQQueue(getQueueName());
         super.setUp();
 
+        clientSslProtocol = null;
         stompConnect();
 
         connection = cf.createConnection("system", "manager");
@@ -2279,6 +2290,57 @@ public class StompTest extends StompTestSupport {
         doTestAckInTransaction(false);
     }
 
+    // Verify that full handshake renegotiation is handled by both SSL
+    // and NIO ssl transports and we don't get stuck. This is primarily
+    // to test NIO handles NEED_TASK but also double checks SSL works
+    @Test(timeout = 60000)
+    public void testHandshakeRenegotiationTlsv12() throws Exception {
+        Assume.assumeTrue(stompConnection.getStompSocket() instanceof SSLSocket);
+
+        // Reset
+        clientSslProtocol = "TLSv1.2";
+        stompDisconnect();
+        stompConnect();
+
+        connectForSslHandshakeTest();
+
+        SSLSocket socket = (SSLSocket) stompConnection.getStompSocket();
+        assertEquals("TLSv1.2", socket.getSession().getProtocol());
+
+        socket.startHandshake();
+        Thread.sleep(100);
+
+        // Wait to get past NEED_TASK as that indicates we correctly handled
+        // the tasks issued for TLSv1.2 renegotiation
+        checkHandshakeStatusAdvances(socket);
+
+        receiveForSslHandshakeTest();
+    }
+
+    private void checkHandshakeStatusAdvances(SSLSocket socket) throws Exception {
+        TransportConnector connector = brokerService.getTransportConnectorByName(transportConnectorName);
+        NioSslTestUtil.checkHandshakeStatusAdvances(connector, socket);
+    }
+
+    private void connectForSslHandshakeTest() throws Exception {
+        String frame = "CONNECT\n" + "login:system\n" + "passcode:manager\n\n" + Stomp.NULL;
+        stompConnection.sendFrame(frame);
+        frame = stompConnection.receiveFrame();
+        assertTrue(frame.startsWith("CONNECTED"));
+        frame = "SEND\n" + "destination:/queue/" + getQueueName() + "\ncontent-length:5" + " \n\n" + "\u0001\u0002\u0000\u0004\u0005" + Stomp.NULL;
+        stompConnection.sendFrame(frame);
+    }
+
+    private void receiveForSslHandshakeTest() throws Exception {
+        String frame = "SUBSCRIBE\n" + "destination:/queue/" + getQueueName() + "\n" + "ack:auto\n\n" + Stomp.NULL;
+        stompConnection.sendFrame(frame);
+        StompFrame message = stompConnection.receive();
+        assertTrue(message.getAction().startsWith("MESSAGE"));
+        String length = message.getHeaders().get("content-length");
+        assertEquals("5", length);
+        assertEquals(5, message.getContent().length);
+    }
+
     public void doTestAckInTransaction(boolean topic) throws Exception {
 
         String frame = "CONNECT\n" + "login:system\n" + "passcode:manager\n\n" + Stomp.NULL;
@@ -2342,7 +2404,7 @@ public class StompTest extends StompTestSupport {
     }
 
     private static Map<ActiveMQDestination, org.apache.activemq.broker.region.Destination> getDestinationMap(BrokerService target,
-                                                                                                             ActiveMQDestination destination) {
+            ActiveMQDestination destination) {
         RegionBroker regionBroker = (RegionBroker) target.getRegionBroker();
         if (destination.isTemporary()) {
             return destination.isQueue() ? regionBroker.getTempQueueRegion().getDestinationMap() :
